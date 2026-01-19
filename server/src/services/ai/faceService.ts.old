@@ -1,0 +1,236 @@
+import * as faceapi from 'face-api.js';
+import sharp from 'sharp';
+// import * as tf from '@tensorflow/tfjs-node';
+import { Canvas, Image, ImageData, loadImage } from 'canvas';
+import path from 'path';
+import fs from 'fs';
+import Face, { IFace } from '../../models/Face';
+import FaceGroup, { IFaceGroup } from '../../models/FaceGroup';
+import MediaFile from '../../models/MediaFile';
+import os from 'os';
+import ffmpeg from 'fluent-ffmpeg';
+import ffmpegPath from '@ffmpeg-installer/ffmpeg';
+import ffprobePath from '@ffprobe-installer/ffprobe';
+
+// Configure FFMPEG
+ffmpeg.setFfmpegPath(ffmpegPath.path);
+ffmpeg.setFfprobePath(ffprobePath.path);
+
+// Monkey patch environment for Node.js
+faceapi.env.monkeyPatch({ Canvas: Canvas as any, Image: Image as any, ImageData: ImageData as any });
+
+const MODELS_PATH = path.join(process.cwd(), 'models');
+
+class FaceService {
+    private isLoaded = false;
+    private labeledFaceDescriptors: faceapi.LabeledFaceDescriptors[] = [];
+
+    async loadModels() {
+        if (this.isLoaded) return;
+
+        console.log('Loading Face AI models...');
+        try {
+            await faceapi.nets.ssdMobilenetv1.loadFromDisk(MODELS_PATH);
+            await faceapi.nets.tinyFaceDetector.loadFromDisk(MODELS_PATH); // Load Tiny
+            await faceapi.nets.faceLandmark68Net.loadFromDisk(MODELS_PATH);
+            await faceapi.nets.faceRecognitionNet.loadFromDisk(MODELS_PATH);
+            this.isLoaded = true;
+            console.log('Face AI models loaded.');
+        } catch (e) {
+            console.error('Failed to load Face AI models:', e);
+            throw e;
+        }
+    }
+
+    async scanImage(filePath: string, mediaFileId: string, userId: string, options: { updateMediaFile: boolean } = { updateMediaFile: true }) {
+        if (!this.isLoaded) await this.loadModels();
+
+        try {
+            // Pre-process with Sharp: Auto-rotate (EXIF) and ensure RGB
+            const buffer = await sharp(filePath)
+                .rotate() // Handle EXIF orientation
+                .toFormat('jpeg') // Canvas likes JPEG too
+                .toBuffer();
+
+            // Load image using canvas from buffer
+            const img = await loadImage(buffer);
+
+            // Detect faces with TinyFaceDetector (often better for smaller faces or quick scans)
+            const output = await faceapi
+                .detectAllFaces(img as any, new faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.1 })) // Standard input size
+                .withFaceLandmarks()
+                .withFaceDescriptors();
+
+            const detections = output; // Rename for clarity
+
+            if (detections.length === 0) {
+                return { count: 0, groupIds: [] };
+            }
+
+            const groups = await FaceGroup.find({ userId });
+            const foundGroupIds: string[] = [];
+
+            // For each face
+            for (const detection of detections) {
+                const descriptor = Array.from(detection.descriptor);
+
+                let bestMatchGroup: IFaceGroup | null = null;
+                let minDistance = 0.45; // Threshold (lower = stricter, 0.6 is typical, 0.4 is strict)
+
+                // Simple Linear Search for Clustering (Optimization: Use specific indexing later if slow)
+                for (const group of groups) {
+                    const distance = faceapi.euclideanDistance(detection.descriptor, group.meanDescriptor);
+                    if (distance < minDistance) {
+                        minDistance = distance;
+                        bestMatchGroup = group;
+                    }
+                }
+
+                let groupId: string;
+                if (bestMatchGroup) {
+                    // Update existing group (incremental mean)
+                    // New Mean = (OldMean * Count + NewVec) / (Count + 1)
+                    const N = bestMatchGroup.faceCount;
+                    const newMean = bestMatchGroup.meanDescriptor.map((val, i) => (val * N + descriptor[i]) / (N + 1));
+
+                    bestMatchGroup.meanDescriptor = newMean;
+                    bestMatchGroup.faceCount += 1;
+                    if (!bestMatchGroup.thumbnailMediaId) bestMatchGroup.thumbnailMediaId = mediaFileId as any;
+                    await bestMatchGroup.save();
+
+                    groupId = bestMatchGroup._id.toString();
+                } else {
+                    // Create new group
+                    const groupName = `Person ${groups.length + 1}`;
+                    const newGroup = await FaceGroup.create({
+                        userId,
+                        name: groupName,
+                        meanDescriptor: descriptor,
+                        faceCount: 1,
+                        thumbnailMediaId: mediaFileId
+                    });
+                    groups.push(newGroup); // Add to local list for next iteration within same photo
+                    groupId = newGroup._id.toString();
+                }
+
+                foundGroupIds.push(groupId);
+
+                // Save Face Record
+                await Face.create({
+                    userId,
+                    mediaFileId,
+                    descriptor
+                });
+            }
+
+            // Update MediaFile (Multiple faces? array? For now, we support primary faceGroupId or array)
+            // Existing schema has `faceGroupId: string`. 
+            // We'll update it. If multiple faces, which one? For now, the FIRST one detected
+            // or maybe we should switch MediaFile to have `faceGroupIds: []`
+            // But to persist backward compatibility, let's just set faceGroupId to the first/most prominent face.
+            // Or better, update MediaFile to `faceGroupIds: [String]`.
+            // For now, let's stick to the current schema and set it to the first found group.
+            // NOTE: This limitation exists in the current Request. User asked "Group person based on face".
+            if (options.updateMediaFile && foundGroupIds.length > 0) {
+                await MediaFile.updateOne({ _id: mediaFileId }, { faceGroupId: foundGroupIds[0] });
+            }
+
+            return { count: detections.length, groupIds: foundGroupIds };
+
+        } catch (e) {
+            console.error(`Error scanning image ${filePath}:`, e);
+            return { count: 0, groupIds: [] };
+        }
+    }
+
+
+
+    async scanVideo(filePath: string, mediaFileId: string, userId: string) {
+        if (!this.isLoaded) await this.loadModels();
+
+        const tempDir = os.tmpdir();
+        const framePaths: string[] = [];
+
+        try {
+            // 1. Get Duration
+            const duration = await new Promise<number>((resolve, reject) => {
+                ffmpeg.ffprobe(filePath, (err, metadata) => {
+                    if (err) return reject(err);
+                    resolve(metadata.format.duration || 0);
+                });
+            });
+
+            if (duration < 1) return 0; // Too short
+
+            // 2. Determine timestamps (3 frames)
+            const timestamps = [duration * 0.2, duration * 0.5, duration * 0.8];
+
+            // 3. Extract Frames
+            await Promise.all(timestamps.map((time, i) => {
+                const outPath = path.join(tempDir, `faces-${mediaFileId}-${i}.jpg`);
+                framePaths.push(outPath);
+                return new Promise((resolve, reject) => {
+                    ffmpeg(filePath)
+                        .screenshots({
+                            timestamps: [time],
+                            filename: path.basename(outPath),
+                            folder: tempDir,
+                            size: '100%'
+                        })
+                        .on('end', resolve)
+                        .on('error', reject);
+                });
+            }));
+
+            // 4. Scan Frames
+            const allGroupIds: string[] = [];
+            let totalFaces = 0;
+
+            for (const framePath of framePaths) {
+                // Ensure file exists before scanning
+                if (fs.existsSync(framePath)) {
+                    const { count, groupIds } = await this.scanImage(framePath, mediaFileId, userId, { updateMediaFile: false });
+                    totalFaces += count;
+                    allGroupIds.push(...groupIds);
+                }
+            }
+
+            // 5. Update MediaFile with dominant group
+            if (allGroupIds.length > 0) {
+                // Find most frequent
+                const counts: Record<string, number> = {};
+                let maxCount = 0;
+                let dominantId = allGroupIds[0];
+
+                for (const id of allGroupIds) {
+                    counts[id] = (counts[id] || 0) + 1;
+                    if (counts[id] > maxCount) {
+                        maxCount = counts[id];
+                        dominantId = id;
+                    }
+                }
+
+                await MediaFile.updateOne({ _id: mediaFileId }, { faceGroupId: dominantId });
+            }
+
+            return totalFaces;
+
+        } catch (e) {
+            console.error(`Error scanning video ${filePath}:`, e);
+            return 0;
+        } finally {
+            // 6. Cleanup
+            for (const p of framePaths) {
+                if (fs.existsSync(p)) fs.unlinkSync(p);
+            }
+        }
+    }
+
+    async wipeData(userId: string) {
+        await Face.deleteMany({ userId });
+        await FaceGroup.deleteMany({ userId });
+        await MediaFile.updateMany({ userId }, { $unset: { faceGroupId: 1 } });
+    }
+}
+
+export default new FaceService();
