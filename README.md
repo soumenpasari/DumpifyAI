@@ -1,5 +1,7 @@
 # Dumpify
 
+![Dumpify Logo](client/public/logo/PNG/block-whitecopy.png)
+
 Dumpify is a self-hosted media backup and management solution that leverages AI for intelligent organization. It allows users to store photos and videos, automatically detecting faces and scenes to organize content into smart albums.
 
 ## 🏗 Architecture
