@@ -3,11 +3,30 @@ import cors from 'cors';
 import helmet from 'helmet';
 import dotenv from 'dotenv';
 import mongoose from 'mongoose';
+import fs from 'fs';
+import path from 'path';
 
 import authRoutes from './routes/auth';
 import userRoutes from './routes/user';
 
 dotenv.config();
+
+// Ensure Directories Exist
+const ensureDirs = () => {
+    const dirs = [
+        path.join(process.cwd(), 'thumbnails'),
+        path.join(process.cwd(), '../client/public/avatars')
+    ];
+
+    dirs.forEach(dir => {
+        if (!fs.existsSync(dir)) {
+            console.log(`Creating directory: ${dir}`);
+            fs.mkdirSync(dir, { recursive: true });
+        }
+    });
+};
+
+ensureDirs();
 
 const app = express();
 const PORT = process.env.PORT || 5000;

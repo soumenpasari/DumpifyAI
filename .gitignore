@@ -27,3 +27,7 @@ env/
 
 # System
 thumbs.db
+
+# Project Specific
+server/thumbnails
+client/public/avatars
