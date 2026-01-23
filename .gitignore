@@ -29,5 +29,5 @@ env/
 thumbs.db
 
 # Project Specific
-server/thumbnails
-client/public/avatars
+server/thumbnails/
+client/public/avatars/
