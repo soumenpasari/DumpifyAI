@@ -343,16 +343,66 @@ router.get('/:id/file', async (req: Request, res: Response): Promise<void> => {
         }
 
 
+        // Differentiate caching based on file type
+        const isVideo = file.fileType === 'video';
 
-        // Use root option to ensure access to absolute paths outside project dir
-        res.sendFile(file.storedPath.substring(1), { root: '/' }, (err) => {
-            if (err) {
-                console.error('Error sending file:', err);
-                if (!res.headersSent) {
-                    res.status(404).send('File not found or inaccessible');
+        if (isVideo) {
+            // VIDEO STREAMING LOGIC
+            const stat = fs.statSync(file.storedPath);
+            const fileSize = stat.size;
+            const range = req.headers.range;
+            const contentType = file.mimeType || 'video/mp4';
+
+            if (range) {
+                const parts = range.replace(/bytes=/, "").split("-");
+                const start = parseInt(parts[0], 10);
+                const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+
+                // Chunk size cannot be larger than the file
+                if (start >= fileSize) {
+                    res.status(416).send('Requested range not satisfiable\n' + start + ' >= ' + fileSize);
+                    return;
                 }
+
+                const chunksize = (end - start) + 1;
+                const fileStream = fs.createReadStream(file.storedPath, { start, end });
+                const head = {
+                    'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+                    'Accept-Ranges': 'bytes',
+                    'Content-Length': chunksize,
+                    'Content-Type': contentType,
+                };
+                res.writeHead(206, head);
+                fileStream.pipe(res);
+            } else {
+                const head = {
+                    'Content-Length': fileSize,
+                    'Content-Type': contentType,
+                    'Accept-Ranges': 'bytes', // Crucial for Chrome to know it CAN request ranges
+                };
+                res.writeHead(200, head);
+                fs.createReadStream(file.storedPath).pipe(res);
             }
-        });
+            return;
+        } else {
+            // IMAGE / OTHER LOGIC (Aggressive Caching)
+            res.setHeader('Cache-Control', 'public, max-age=31557600, immutable');
+
+            // Send the file
+            res.sendFile(file.storedPath, {
+                cacheControl: false,
+                immutable: true
+            }, (err: any) => {
+                if (err) {
+                    if (err.code !== 'ECONNABORTED' && err.syscall !== 'write') {
+                        console.error('Error sending file:', err);
+                    }
+                    if (!res.headersSent) {
+                        res.status(404).send('File not found or inaccessible');
+                    }
+                }
+            });
+        }
 
     } catch (error) {
         res.status(500).send('Server error');
@@ -374,55 +424,54 @@ router.get('/:id/thumbnail', async (req: Request, res: Response): Promise<void> 
             return;
         }
 
-        // 1. Prioritize On-the-fly generation for Images (to ensure correct rotation/EXIF)
-        // This fixes issues where pre-generated thumbnails might be rotated incorrectly.
-        // We rely on browser caching (max-age=86400) to mitigate the performance cost.
-        console.log(`[Thumbnail] Checking ${file._id}: Type=${file.fileType}, Path=${file.storedPath}, Exists=${fs.existsSync(file.storedPath)}`);
-
+        // 1. Prioritize On-the-fly generation for Images
         if (file.fileType === 'image' && fs.existsSync(file.storedPath)) {
             try {
                 const image = sharp(file.storedPath);
-                // ... (existing image logic)
-                const metadata = await image.metadata();
-                // console.log(`[Thumbnail] ${file._id} Orientation: ${metadata.orientation}`);
 
-                // Generate buffer first to handle errors gracefully
                 const buffer = await image
                     .rotate() // Auto-orient based on EXIF
                     .resize(300, 300, { fit: 'cover' })
-                    .jpeg({ quality: 80 })
+                    .jpeg({ quality: 80, mozjpeg: true })
                     .toBuffer();
 
                 res.type('image/jpeg');
-                res.set('Cache-Control', 'public, max-age=86400');
+                res.set('Cache-Control', 'public, max-age=86400, immutable');
                 res.send(buffer);
                 return;
             } catch (e) {
                 console.error(`[Thumbnail] Generation failed for ${file._id}:`, e);
-                // If generation fails, fall through to pre-generated thumbnail or original
+                // Fallthrough to other methods
             }
         }
 
-        // 2. Serve pre-generated thumbnail if exists (Videos, Documents, or Image generation failed)
+        // 2. Serve pre-generated thumbnail if exists
         if (file.thumbnailPath && fs.existsSync(file.thumbnailPath)) {
             res.type('image/jpeg');
-            res.set('Cache-Control', 'public, max-age=86400');
+            res.set('Cache-Control', 'public, max-age=86400, immutable');
             fs.createReadStream(file.thumbnailPath).pipe(res);
             return;
         }
 
         // 3. Fallback: Serve original file
         if (fs.existsSync(file.storedPath)) {
-            if (file.mimeType) res.type(file.mimeType);
-            fs.createReadStream(file.storedPath).pipe(res);
-        } else {
-            res.status(404).send('File missing');
+            // For video, we can't easily fallback to original as thumb, so maybe just 404 or a placeholder?
+            // But for now, let's try serving it if it's an image.
+            if (file.fileType === 'image') {
+                if (file.mimeType) res.type(file.mimeType);
+                fs.createReadStream(file.storedPath).pipe(res);
+                return;
+            }
         }
+
+        res.status(404).send('Thumbnail not available');
 
     } catch (error) {
         res.status(500).send('Server error');
     }
 });
+
+// PATCH /:id/rating
 
 // PATCH /:id/rating
 router.patch('/:id/rating', checkUser, async (req: Request, res: Response): Promise<void> => {

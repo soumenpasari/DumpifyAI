@@ -53,4 +53,27 @@ router.post('/login', async (req, res) => {
         res.status(500).json({ message: 'Server error', error });
     }
 });
+// Update Password
+router.put('/password', async (req, res) => {
+    try {
+        const { newPassword, username } = req.body;
+        // Allow passing username via query if not in body
+        const targetUsername = username || req.query.username;
+        if (!targetUsername || !newPassword) {
+            res.status(400).json({ message: 'Username and new password are required' });
+            return;
+        }
+        const user = await User_1.default.findOne({ username: targetUsername });
+        if (!user) {
+            res.status(404).json({ message: 'User not found' });
+            return;
+        }
+        user.password = newPassword;
+        await user.save();
+        res.json({ message: 'Password updated successfully' });
+    }
+    catch (error) {
+        res.status(500).json({ message: 'Server error', error });
+    }
+});
 exports.default = router;

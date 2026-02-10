@@ -176,7 +176,11 @@ class FaceProcessor:
             # user workspace is /home/soumen-pasari/Code/Pet projects/Dumpify
             # Next.js public: client/public/avatars
             
-            base_dir = "/home/soumen-pasari/Code/Pet projects/Dumpify/client/public/avatars"
+            # Use dynamic path relative to this file
+            # core/face_processor.py -> ../../client/public/avatars
+            current_dir = os.path.dirname(os.path.abspath(__file__))
+            project_root = os.path.dirname(os.path.dirname(current_dir))
+            base_dir = os.path.join(project_root, "client", "public", "avatars")
             os.makedirs(base_dir, exist_ok=True)
             
             filename = f"{person_id}.jpg"

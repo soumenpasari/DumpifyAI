@@ -10,3 +10,4 @@ scikit-learn
 transformers
 torch
 torchvision
+imageio-ffmpeg

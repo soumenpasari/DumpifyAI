@@ -14,6 +14,7 @@ const stat = promisify(fs.stat);
 const copyFile = promisify(fs.copyFile);
 const readdir = promisify(fs.readdir);
 
+
 // --- Helpers ---
 const ensureDir = (dirPath: string) => {
     if (!fs.existsSync(dirPath)) {
@@ -51,18 +52,20 @@ router.get('/browse', async (req: Request, res: Response): Promise<void> => {
             res.status(400).json({ message: 'Username required' });
             return;
         }
-        // Basic auth check already done by checkUser if applied, but here we just check user exists
-        const user = await User.findOne({ username });
-        if (!user) {
-            res.status(404).json({ message: 'User not found' });
+
+        // 1. Root Request: List Drives & MTP Devices
+        if (!browsePath || browsePath === 'ROOT') {
+            const drives = await listDrives();
+            res.json({
+                currentPath: '',
+                parentPath: null,
+                folders: drives
+            });
             return;
         }
 
-        // Default to home dir if no path provided
-        if (!browsePath) {
-            browsePath = process.env.HOME || '/';
-        }
-
+        // 3. Standard File System Request
+        // Ensure path exists
         if (!fs.existsSync(browsePath)) {
             res.status(400).json({ message: 'Path does not exist' });
             return;
@@ -75,14 +78,38 @@ router.get('/browse', async (req: Request, res: Response): Promise<void> => {
 
         res.json({
             currentPath: path.resolve(browsePath),
-            parentPath: path.resolve(browsePath, '..'),
+            parentPath: path.dirname(browsePath),
             folders
         });
 
     } catch (error) {
+        console.error("Browse error:", error);
         res.status(500).json({ message: 'Server error', error });
     }
 });
+
+// --- System Helpers ---
+import { exec } from 'child_process';
+
+const execAsync = promisify(exec);
+
+async function listDrives(): Promise<string[]> {
+    try {
+        // Use WMIC to get logical drives
+        const { stdout } = await execAsync('wmic logicaldisk get caption');
+        // Output format:
+        // Caption
+        // C:
+        // D:
+        return stdout.split('\n')
+            .map(line => line.trim())
+            .filter(line => line.length === 2 && line.endsWith(':'))
+            .map(drive => drive + '\\'); // C:\
+    } catch (e) {
+        console.error("Failed to list drives:", e);
+        return ['C:\\']; // Fallback
+    }
+}
 
 // GET / - List Blueprints
 router.get('/', async (req: Request, res: Response): Promise<void> => {
@@ -128,7 +155,7 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         }
 
         // Validate Source Folder
-        if (!fs.existsSync(sourceFolder)) {
+        if (!sourceFolder.startsWith('MTP://') && !fs.existsSync(sourceFolder)) {
             res.status(400).json({ message: 'Source folder does not exist' });
             return;
         }
@@ -162,7 +189,7 @@ router.put('/:id', async (req: Request, res: Response): Promise<void> => {
         const blueprintId = req.params.id;
 
         // Validate Source Folder if provided
-        if (sourceFolder && !fs.existsSync(sourceFolder)) {
+        if (sourceFolder && !sourceFolder.startsWith('MTP://') && !fs.existsSync(sourceFolder)) {
             res.status(400).json({ message: 'Source folder does not exist' });
             return;
         }
@@ -242,7 +269,10 @@ router.post('/:id/execute', async (req: Request, res: Response): Promise<void> =
         const user = blueprint.userId as any; // Populated
 
         // Determine Target Folder: Blueprint override > Global User Setting
-        const targetRoot = (blueprint as any).targetFolder || user.targetBackupFolder;
+        // Determine Target Folder: Blueprint override > Global User Setting
+        // Normalize path to prevent issues like D:\:\
+        const rawTarget = (blueprint as any).targetFolder || user.targetBackupFolder;
+        const targetRoot = rawTarget ? path.resolve(path.normalize(rawTarget)) : null;
 
         if (!targetRoot) {
             res.status(400).json({ message: 'Target backup folder not set' });
@@ -295,12 +325,19 @@ async function runBackupJob(blueprint: any, targetRoot: string) {
             ...(fileTypes.images || []),
             ...(fileTypes.videos || []),
             ...(fileTypes.documents || [])
-        ].map(ext => ext.toLowerCase().replace('.', ''));
+        ].map((ext: string) => ext.toLowerCase().replace('.', ''));
+        console.log(`[DEBUG] Allowed Extensions: ${JSON.stringify(allExtensions)}`);
 
-        const filesToProcess: string[] = [];
-        let totalBytesToProcess = 0;
+        interface FileItem {
+            path: string;
+            size: number;
+            birthtime: Date;
+        }
 
-        async function scanDir(dir: string) {
+        const filesToProcess: FileItem[] = [];
+
+        // --- Standard FS Logic ---
+        const scanDir = async (dir: string) => {
             const items = await readdir(dir);
             for (const item of items) {
                 const fullPath = path.join(dir, item);
@@ -311,29 +348,30 @@ async function runBackupJob(blueprint: any, targetRoot: string) {
                     } else if (stats.isFile()) {
                         const ext = path.extname(fullPath).toLowerCase().replace('.', '');
                         if (allExtensions.includes(ext)) {
-                            filesToProcess.push(fullPath);
-                            totalBytesToProcess += stats.size;
+                            filesToProcess.push({
+                                path: fullPath,
+                                size: stats.size,
+                                birthtime: stats.birthtime,
+                            });
                         }
                     }
                 } catch (e) {
                     console.error(`Error scanning ${fullPath}:`, e);
                 }
             }
-        }
-
+        };
         await scanDir(sourceFolder);
 
         // Update Total
         const progress = backupProgress.get(bpIdStr);
         if (progress) {
             progress.total = filesToProcess.length;
-            // We can also store totalBytesToProcess if we want progress by size
         }
 
         console.log(`Found ${filesToProcess.length} files to backup.`);
 
         // 2. Process Each File
-        for (const filePath of filesToProcess) {
+        for (const fileItem of filesToProcess) {
             // Check Cancellation
             if (backupProgress.get(bpIdStr)?.isCancelled) {
                 console.log(`Backup ${bpIdStr} cancelled.`);
@@ -341,26 +379,26 @@ async function runBackupJob(blueprint: any, targetRoot: string) {
             }
 
             try {
-                const fileStats = await stat(filePath);
-                const creationDate = fileStats.birthtime;
-                const year = creationDate.getFullYear().toString();
-                const month = (creationDate.getMonth() + 1).toString().padStart(2, '0');
-                const filename = path.basename(filePath);
+                const creationDate = fileItem.birthtime;
+                const year = isNaN(creationDate.getFullYear()) ? 'Unknown' : creationDate.getFullYear().toString();
+                const month = isNaN(creationDate.getMonth()) ? '00' : (creationDate.getMonth() + 1).toString().padStart(2, '0');
+                const filename = path.basename(fileItem.path);
 
                 // Determine Type
                 const ext = path.extname(filename).toLowerCase().replace('.', '');
                 let type: 'image' | 'video' | 'document' = 'document';
-                let subfolder = 'documents';
 
-                if (fileTypes.images.includes(ext)) {
+                if (fileTypes.images?.includes(ext)) {
                     type = 'image';
-                    subfolder = 'images';
-                } else if (fileTypes.videos.includes(ext)) {
+                } else if (fileTypes.videos?.includes(ext)) {
                     type = 'video';
-                    subfolder = 'videos';
                 }
 
                 // Target: /Year/Month/Type/filename
+                let subfolder = 'documents';
+                if (type === 'image') subfolder = 'images';
+                else if (type === 'video') subfolder = 'videos';
+
                 const targetDir = path.join(targetRoot, year, month, subfolder);
                 ensureDir(targetDir);
 
@@ -370,21 +408,16 @@ async function runBackupJob(blueprint: any, targetRoot: string) {
                 if (fs.existsSync(targetPath)) {
                     console.log(`Skipping ${filename}, already exists.`);
                     const currentProgress = backupProgress.get(bpIdStr);
-                    if (currentProgress) {
-                        currentProgress.processed++;
-                        // We might want to update stats? Or just processed count?
-                        // If we skip, we don't add to "images" count etc?
-                        // Usually "processed" is just a progress bar ticker.
-                    }
+                    if (currentProgress) currentProgress.processed++;
                     continue;
                 }
 
                 // Copy File
-                await copyFile(filePath, targetPath);
+                await copyFile(fileItem.path, targetPath);
 
                 // Generate Thumbnail (if needed)
                 let thumbnailPath = '';
-                const thumbnailsDir = path.join(targetRoot, '.thumbnails', year, month); // Keep thumbnails separate or parallel? Keeping separate to not clutter
+                const thumbnailsDir = path.join(targetRoot, '.thumbnails', year, month);
 
                 if (type === 'image' || type === 'video') {
                     ensureDir(thumbnailsDir);
@@ -429,7 +462,7 @@ async function runBackupJob(blueprint: any, targetRoot: string) {
                         storedPath: targetPath,
                         fileType: type,
                         fileExtension: ext,
-                        fileSize: fileStats.size,
+                        fileSize: fileItem.size,
                         mimeType: 'application/octet-stream',
                         thumbnailPath: thumbnailPath,
                         createdAt: creationDate,
@@ -449,31 +482,18 @@ async function runBackupJob(blueprint: any, targetRoot: string) {
                     else if (type === 'video') currentProgress.stats.videos++;
                     else currentProgress.stats.documents++;
 
-                    currentProgress.stats.totalSize += fileStats.size;
+                    currentProgress.stats.totalSize += fileItem.size;
                 }
 
             } catch (err) {
-                console.error(`Error processing ${filePath}:`, err);
+                console.error(`Error processing ${fileItem.path}:`, err);
             }
         }
 
         // Finish
         const finalProgress = backupProgress.get(bpIdStr);
         if (finalProgress) {
-            // If cancelled, loop breaks but status might still be running.
-            // Check if it was cancelled
-            if (finalProgress.isCancelled) {
-                finalProgress.status = 'idle'; // Or 'cancelled' if we add that state, keeping it idle/completed for simplicity or 'error'
-                // Let's set it to 'idle' so run button appears again, or 'completed' so we see stats?
-                // User wants to stop it. Ideally 'idle' so they can restart.
-                // But they might want to see how much was done. 
-                // Let's assume 'completed' but partial? 
-                // Simple approach: Completed.
-                finalProgress.status = 'completed';
-            } else {
-                finalProgress.status = 'completed';
-            }
-            // REMOVED AUTO-CLEAR
+            finalProgress.status = 'completed';
         }
 
     } catch (error) {
